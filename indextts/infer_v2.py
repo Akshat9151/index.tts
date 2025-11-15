@@ -9,7 +9,7 @@ import librosa
 import torch
 import torchaudio
 from torch.nn.utils.rnn import pad_sequence
-
+from transformers import AutoModelForCausalLM
 import warnings
 
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -37,8 +37,8 @@ import torch.nn.functional as F
 
 class IndexTTS2:
     def __init__(
-            self, cfg_path="checkpoints/config.yaml", model_dir="checkpoints", use_fp16=False, device=None,
-            use_cuda_kernel=None,use_deepspeed=False
+        self, cfg_path="checkpoints/config.yaml", model_dir="checkpoints", use_fp16=False, device=None,
+        use_cuda_kernel=None, use_deepspeed=False, use_fast_cpu=False
     ):
         """
         Args:
@@ -74,6 +74,12 @@ class IndexTTS2:
         self.cfg = OmegaConf.load(cfg_path)
         self.model_dir = model_dir
         self.dtype = torch.float16 if self.use_fp16 else None
+        # flag to enable extra-aggressive CPU defaults for faster (lower-quality) generation
+        # use_fast_cpu may be 0 (off), 1 (fast), or 2 (very fast)
+        try:
+            self.use_fast_cpu = int(use_fast_cpu)
+        except Exception:
+            self.use_fast_cpu = 1 if bool(use_fast_cpu) else 0
         self.stop_mel_token = self.cfg.gpt.stop_mel_token
 
         self.qwen_emo = QwenEmotion(os.path.join(self.model_dir, self.cfg.qwen_emo_path))
@@ -314,6 +320,19 @@ class IndexTTS2:
               verbose=False, max_text_tokens_per_segment=120, **generation_kwargs):
         print(">> starting inference...")
         self._set_gr_progress(0, "starting inference...")
+        # On CPU, configure PyTorch thread usage to use (num_cores - 1)
+        # so we can utilize available cores without starving the system.
+        if self.device == "cpu":
+            try:
+                import multiprocessing
+                num_threads = max(1, multiprocessing.cpu_count() - 1)
+                # cap threads to a reasonable number
+                num_threads = min(num_threads, 8)
+                torch.set_num_threads(num_threads)
+                if verbose:
+                    print(f">> set torch threads to: {num_threads}")
+            except Exception:
+                pass
         if verbose:
             print(f"origin text:{text}, spk_audio_prompt:{spk_audio_prompt}, "
                   f"emo_audio_prompt:{emo_audio_prompt}, emo_alpha:{emo_alpha}, "
@@ -427,15 +446,75 @@ class IndexTTS2:
             print("segments count:", segments_count)
             print("max_text_tokens_per_segment:", max_text_tokens_per_segment)
             print(*segments, sep="\n")
-        do_sample = generation_kwargs.pop("do_sample", True)
-        top_p = generation_kwargs.pop("top_p", 0.8)
-        top_k = generation_kwargs.pop("top_k", 30)
-        temperature = generation_kwargs.pop("temperature", 0.8)
+        # Configure generation defaults. If running on CPU, use faster, lower-quality
+        # defaults to dramatically reduce runtime (fewer beams, fewer tokens, fewer
+        # diffusion steps). These can still be overridden by passing explicit
+        # generation kwargs (from the UI or programmatically).
+        is_cpu = (self.device == "cpu")
+        if is_cpu:
+            # three levels: 0 = default CPU, 1 = fast_cpu, 2 = very_fast_cpu
+            fast_level = getattr(self, "use_fast_cpu", 0)
+            if fast_level == 2:
+                cpu_defaults = {
+                    "do_sample": True,
+                    "top_p": 0.45,
+                    "top_k": 3,
+                    "temperature": 0.55,
+                    "length_penalty": 0.0,
+                    "num_beams": 1,
+                    "repetition_penalty": 2.0,
+                    "max_mel_tokens": 200,
+                    "diffusion_steps": 4,
+                }
+            elif fast_level == 1:
+                cpu_defaults = {
+                    "do_sample": True,
+                    "top_p": 0.6,
+                    "top_k": 10,
+                    "temperature": 0.7,
+                    "length_penalty": 0.0,
+                    "num_beams": 1,
+                    "repetition_penalty": 5.0,
+                    "max_mel_tokens": 400,
+                    # diffusion steps for s2mel (set later)
+                    "diffusion_steps": 8,
+                }
+            else:
+                cpu_defaults = {
+                    "do_sample": True,
+                    "top_p": 0.8,
+                    "top_k": 30,
+                    "temperature": 0.8,
+                    "length_penalty": 0.0,
+                    "num_beams": 3,
+                    "repetition_penalty": 10.0,
+                    "max_mel_tokens": 1500,
+                    "diffusion_steps": 25,
+                }
+        else:
+            cpu_defaults = {
+                "do_sample": True,
+                "top_p": 0.8,
+                "top_k": 30,
+                "temperature": 0.8,
+                "length_penalty": 0.0,
+                "num_beams": 3,
+                "repetition_penalty": 10.0,
+                "max_mel_tokens": 1500,
+                "diffusion_steps": 25,
+            }
+
+        # allow user overrides via generation_kwargs
+        do_sample = generation_kwargs.pop("do_sample", cpu_defaults["do_sample"])
+        top_p = generation_kwargs.pop("top_p", cpu_defaults["top_p"])
+        top_k = generation_kwargs.pop("top_k", cpu_defaults["top_k"])
+        temperature = generation_kwargs.pop("temperature", cpu_defaults["temperature"])
         autoregressive_batch_size = 1
-        length_penalty = generation_kwargs.pop("length_penalty", 0.0)
-        num_beams = generation_kwargs.pop("num_beams", 3)
-        repetition_penalty = generation_kwargs.pop("repetition_penalty", 10.0)
-        max_mel_tokens = generation_kwargs.pop("max_mel_tokens", 1500)
+        length_penalty = generation_kwargs.pop("length_penalty", cpu_defaults["length_penalty"])
+        num_beams = generation_kwargs.pop("num_beams", cpu_defaults["num_beams"])
+        repetition_penalty = generation_kwargs.pop("repetition_penalty", cpu_defaults["repetition_penalty"])
+        max_mel_tokens = generation_kwargs.pop("max_mel_tokens", cpu_defaults["max_mel_tokens"])
+        diffusion_steps = generation_kwargs.pop("diffusion_steps", cpu_defaults["diffusion_steps"])
         sampling_rate = 22050
 
         wavs = []
@@ -544,7 +623,6 @@ class IndexTTS2:
                 dtype = None
                 with torch.amp.autocast(text_tokens.device.type, enabled=dtype is not None, dtype=dtype):
                     m_start_time = time.perf_counter()
-                    diffusion_steps = 25
                     inference_cfg_rate = 0.7
                     latent = self.s2mel.models['gpt_layer'](latent)
                     S_infer = self.semantic_codec.quantizer.vq2emb(codes.unsqueeze(1))
@@ -557,11 +635,18 @@ class IndexTTS2:
                                                                  n_quantizers=3,
                                                                  f0=None)[0]
                     cat_condition = torch.cat([prompt_condition, cond], dim=1)
-                    vc_target = self.s2mel.models['cfm'].inference(cat_condition,
-                                                                   torch.LongTensor([cat_condition.size(1)]).to(
-                                                                       cond.device),
-                                                                   ref_mel, style, None, diffusion_steps,
-                                                                   inference_cfg_rate=inference_cfg_rate)
+                    # Use the (possibly reduced) diffusion_steps value configured
+                    # above. Reducing diffusion_steps on CPU gives a large speedup
+                    # at the cost of a modest quality drop.
+                    vc_target = self.s2mel.models['cfm'].inference(
+                        cat_condition,
+                        torch.LongTensor([cat_condition.size(1)]).to(cond.device),
+                        ref_mel,
+                        style,
+                        None,
+                        diffusion_steps,
+                        inference_cfg_rate=inference_cfg_rate,
+                    )
                     vc_target = vc_target[:, :, ref_mel.size(-1):]
                     s2mel_time += time.perf_counter() - m_start_time
 
@@ -623,7 +708,7 @@ class QwenEmotion:
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_dir)
         self.model = AutoModelForCausalLM.from_pretrained(
             self.model_dir,
-            torch_dtype="float16",  # "auto"
+            torch_dtype=torch.float16,  # "auto" 
             device_map="auto"
         )
         self.prompt = "文本情感分类"

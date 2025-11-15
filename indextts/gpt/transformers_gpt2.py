@@ -57,7 +57,7 @@ from transformers.utils import (
     replace_return_docstrings,
 )
 from transformers.utils.model_parallel_utils import assert_device_map, get_device_map
-from transformers.models.gpt2.configuration_gpt2 import GPT2Config
+from indextts.gpt.config import GPT2Config
 
 
 if is_flash_attn_2_available():

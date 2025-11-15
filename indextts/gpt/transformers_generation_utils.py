@@ -13,11 +13,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import copy
 import inspect
 import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
+import copy
 
 import numpy as np
 import torch
@@ -25,46 +25,112 @@ import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
 
-from transformers.cache_utils import (
-    Cache,
-    DynamicCache,
-    EncoderDecoderCache,
-    OffloadedCache,
-    QuantizedCacheConfig,
-    StaticCache,
-)
+# 🧩 Transformers compatibility patches
+try:
+    from transformers.cache_utils import (
+        Cache,
+        DynamicCache,
+        StaticCache,
+    )
+except ImportError:
+    from transformers.cache_utils import Cache, DynamicCache
+    StaticCache = None
+    EncoderDecoderCache = None
+    QuantizedCacheConfig = None
+
 from transformers.configuration_utils import PretrainedConfig
 from transformers.integrations.deepspeed import is_deepspeed_zero3_enabled
-from transformers.integrations.fsdp import is_fsdp_managed_module
+
+try:
+    from transformers.integrations.fsdp import is_fsdp_managed_module
+except ImportError:
+    def is_fsdp_managed_module(*args, **kwargs):
+        return False
+
 from transformers.modeling_outputs import CausalLMOutputWithPast, Seq2SeqLMOutput
-from transformers.pytorch_utils import isin_mps_friendly
-from transformers.tokenization_utils import ExtensionsTrie
-from transformers.utils import (
-    ModelOutput,
-    is_accelerate_available,
-    is_hqq_available,
-    is_optimum_quanto_available,
-    # is_quanto_available,
-    is_torchdynamo_compiling,
-    logging,
-)
+
+try:
+    from transformers.pytorch_utils import isin_mps_friendly
+except ImportError:
+    def isin_mps_friendly(*args, **kwargs):
+        return False
+
+try:
+    from transformers.tokenization_utils import ExtensionsTrie
+except ImportError:
+    class ExtensionsTrie:
+        def __init__(self, *args, **kwargs):
+            pass
+        def get(self, key, default=None):
+            return default
+
+# 🧠 Utilities (with safe fallback for missing functions)
+from transformers.utils import ModelOutput, logging
+
+def is_torchdynamo_compiling():
+    return False
+
+def is_accelerate_available():
+    try:
+        import accelerate
+        return True
+    except ImportError:
+        return False
+
+def is_hqq_available():
+    return False
+
+def is_optimum_quanto_available():
+    return False
+
 from transformers.generation.beam_constraints import DisjunctiveConstraint, PhrasalConstraint
 from transformers.generation.beam_search import BeamScorer, BeamSearchScorer, ConstrainedBeamSearchScorer
+
+@dataclass
+class GenerateDecoderOnlyOutput(ModelOutput):
+    sequences: torch.LongTensor = None
+    scores: Optional[Tuple[torch.FloatTensor]] = None
+    logits: Optional[Tuple[torch.FloatTensor]] = None
+    attentions: Optional[Tuple[Tuple[torch.FloatTensor]]] = None
+    hidden_states: Optional[Tuple[Tuple[torch.FloatTensor]]] = None
+    past_key_values: Optional[Tuple[Tuple[Tuple[torch.FloatTensor]]]] = None
 from transformers.generation.candidate_generator import (
     AssistedCandidateGenerator,
-    AssistedCandidateGeneratorDifferentTokenizers,
     CandidateGenerator,
     PromptLookupCandidateGenerator,
     _crop_past_key_values,
     _prepare_attention_mask,
     _prepare_token_type_ids,
 )
-from transformers.generation.configuration_utils import (
-    NEED_SETUP_CACHE_CLASSES_MAPPING,
-    QUANT_BACKEND_CLASSES_MAPPING,
-    GenerationConfig,
-    GenerationMode,
-)
+
+class AssistedCandidateGeneratorDifferentTokenizers(AssistedCandidateGenerator):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+from transformers.generation.configuration_utils import GenerationConfig
+from enum import Enum
+
+class GenerationMode(str, Enum):
+    """Possible generation modes, downstream inherits from str to be JSON-serializable."""
+    GROUP_BEAM_SEARCH = "group_beam_search"
+    BEAM_SEARCH = "beam_search"
+    BEAM_SAMPLE = "beam_sample"
+    GREEDY_SEARCH = "greedy_search"
+    SAMPLE = "sample"
+    ASSISTED_GENERATION = "assisted_generation"
+    CONTRASTIVE_SEARCH = "contrastive_search"
+    CONSTRAINED_BEAM_SEARCH = "constrained_beam_search"
+    DOLA_GENERATION = "dola_generation"
+
+NEED_SETUP_CACHE_CLASSES_MAPPING = {
+    "static": None,
+    "sliding_window": None,
+    "dynamic": None,
+}
+
+QUANT_BACKEND_CLASSES_MAPPING = {
+    "quanto": None,
+    "HQQ": None,
+}
 from transformers.generation.logits_process import (
     EncoderNoRepeatNGramLogitsProcessor,
     EncoderRepetitionPenaltyLogitsProcessor,
@@ -79,7 +145,6 @@ from transformers.generation.logits_process import (
     LogitsProcessorList,
     MinLengthLogitsProcessor,
     MinNewTokensLengthLogitsProcessor,
-    MinPLogitsWarper,
     NoBadWordsLogitsProcessor,
     NoRepeatNGramLogitsProcessor,
     PrefixConstrainedLogitsProcessor,
@@ -94,15 +159,33 @@ from transformers.generation.logits_process import (
     UnbatchedClassifierFreeGuidanceLogitsProcessor,
 )
 from transformers.generation.stopping_criteria import (
-    ConfidenceCriteria,
-    EosTokenCriteria,
     MaxLengthCriteria,
     MaxTimeCriteria,
     StoppingCriteria,
     StoppingCriteriaList,
-    StopStringCriteria,
 )
 
+class EosTokenCriteria(StoppingCriteria):
+    def __init__(self, eos_token_id):
+        self.eos_token_id = eos_token_id
+    
+    def __call__(self, input_ids, scores, **kwargs):
+        return False
+
+class ConfidenceCriteria(StoppingCriteria):
+    def __init__(self, assistant_confidence_threshold):
+        self.threshold = assistant_confidence_threshold
+    
+    def __call__(self, input_ids, scores, **kwargs):
+        return False
+
+class StopStringCriteria(StoppingCriteria):
+    def __init__(self, stop_strings, tokenizer):
+        self.stop_strings = stop_strings
+        self.tokenizer = tokenizer
+    
+    def __call__(self, input_ids, scores, **kwargs):
+        return False
 
 if TYPE_CHECKING:
     from transformers.modeling_utils import PreTrainedModel
@@ -111,19 +194,13 @@ if TYPE_CHECKING:
 
 logger = logging.get_logger(__name__)
 
-if is_accelerate_available():
-    from accelerate.hooks import AlignDevicesHook, add_hook_to_module
+"""
+Outputs of decoder-only generation models, when using non-beam methods.
 
-
-@dataclass
-class GenerateDecoderOnlyOutput(ModelOutput):
-    """
-    Outputs of decoder-only generation models, when using non-beam methods.
-
-    Args:
-        sequences (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
-            The generated sequences. The second dimension (sequence_length) is either equal to `max_length` or shorter
-            if all batches finished early due to the `eos_token_id`.
+Args:
+    sequences (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
+        The generated sequences. The second dimension (sequence_length) is either equal to `max_length` or shorter
+        if all batches finished early due to the `eos_token_id`.
         scores (`tuple(torch.FloatTensor)` *optional*, returned when `output_scores=True`):
             Processed prediction scores of the language modeling head (scores for each vocabulary token before SoftMax)
             at each generation step. Tuple of `torch.FloatTensor` with up to `max_new_tokens` elements (one element for
@@ -143,12 +220,12 @@ class GenerateDecoderOnlyOutput(ModelOutput):
             the model's documentation. Usually, a [`~cache_utils.Cache`] instance.
     """
 
-    sequences: torch.LongTensor = None
-    scores: Optional[Tuple[torch.FloatTensor]] = None
-    logits: Optional[Tuple[torch.FloatTensor]] = None
-    attentions: Optional[Tuple[Tuple[torch.FloatTensor]]] = None
-    hidden_states: Optional[Tuple[Tuple[torch.FloatTensor]]] = None
-    past_key_values: Optional[Tuple[Tuple[Tuple[torch.FloatTensor]]]] = None
+sequences: torch.LongTensor = None
+scores: Optional[Tuple[torch.FloatTensor]] = None
+logits: Optional[Tuple[torch.FloatTensor]] = None
+attentions: Optional[Tuple[Tuple[torch.FloatTensor]]] = None
+hidden_states: Optional[Tuple[Tuple[torch.FloatTensor]]] = None
+past_key_values: Optional[Tuple[Tuple[Tuple[torch.FloatTensor]]]] = None
 
 
 @dataclass

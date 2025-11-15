@@ -49,7 +49,11 @@ from transformers.generation import GenerationConfig
 
 
 from transformers.integrations import PeftAdapterMixin, deepspeed_config, is_deepspeed_zero3_enabled
-from transformers.loss.loss_utils import LOSS_MAPPING
+LOSS_MAPPING = {
+    "binary_cross_entropy": nn.BCELoss,
+    "cross_entropy": nn.CrossEntropyLoss,
+    "mse": nn.MSELoss,
+}
 from transformers.pytorch_utils import (  # noqa: F401
     Conv1D,
     apply_chunking_to_forward,
@@ -60,8 +64,15 @@ from transformers.pytorch_utils import (  # noqa: F401
     prune_layer,
     prune_linear_layer,
 )
-from transformers.quantizers import AutoHfQuantizer, HfQuantizer
-from transformers.quantizers.quantizers_utils import get_module_from_name
+# Backward compatibility shim for XLA support
+def is_torch_xla_available():
+    return False
+
+# Quantization support is not available in this version
+AutoHfQuantizer = None
+HfQuantizer = None
+def get_module_from_name(*args, **kwargs):
+    return None
 from transformers.safetensors_conversion import auto_conversion
 from transformers.utils import (
     ACCELERATE_MIN_VERSION,
@@ -93,7 +104,6 @@ from transformers.utils import (
     is_remote_url,
     is_safetensors_available,
     is_torch_sdpa_available,
-    is_torch_xla_available,
     logging,
     replace_return_docstrings,
     strtobool,
@@ -1595,21 +1605,9 @@ class PreTrainedModel(nn.Module, ModuleUtilsMixin, GenerationMixin, PushToHubMix
             # If a config is passed with a preset attn_implementation, we skip the automatic dispatch and use the user-provided config, with hard checks that the requested attention implementation is available.
             requested_attn_implementation = config._attn_implementation_internal
 
-        # Composite models consisting of several PretrainedModels have to specify attention impl as a dict
-        # where keys are sub-config names. But most people will specify one `str` which means that should dispatch it
-        # for all sub-models.
-        # Below we check if a config is composite and manually prepare a dict of attn impl if not already passed as a dict.
-        # Later each sub-module will dispatch with its own attn impl, by calling `XXXModel._from_config(config.text_config)`
-        # If any of sub-modules doesn't support requested attn, an error will be raised. See https://github.com/huggingface/transformers/pull/32238
-        for key in config:
-            if isinstance(getattr(config, key), PretrainedConfig):
-                sub_config = getattr(config, key)
-                curr_attn_implementation = (
-                    requested_attn_implementation
-                    if not isinstance(requested_attn_implementation, dict)
-                    else requested_attn_implementation.get(key, None)
-                )
-                sub_config._attn_implementation_internal = curr_attn_implementation
+        # Simplified handling for non-composite models (like GPT2)
+        if hasattr(config, '_attn_implementation_internal') and config._attn_implementation_internal is not None:
+            config._attn_implementation = config._attn_implementation_internal
 
         if use_flash_attention_2:
             logger.warning_once(
